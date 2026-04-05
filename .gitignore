@@ -1,0 +1,31 @@
+# Cached experts (large binary files)
+experts/*.zip
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Logs & temp outputs
+*.txt
+run_stderr.txt
+run_stdout.txt
+
+# Virtual env
+env/
+
+# IDE / system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# NVIDIA stuff
+NVIDIA Corporation/
+
+# Claude internal
+.claude/
+
+# Hub cache
+hub/

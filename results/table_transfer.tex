@@ -1,0 +1,20 @@
+\begin{table}[t]
+\centering
+\caption{Transfer performance (avg return on held-out $\theta$). \textbf{Bold}: best among transfer methods.}
+\label{tab:transfer}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Method} & \textbf{Pendulum Gravity} & \textbf{Pendulum Length} & \textbf{Hopper Gravity} & \textbf{HalfCheetah Gravity} & \textbf{Walker2d Gravity} & \textbf{Avg} \\
+\midrule
+\textit{Oracle PPO} & -510.2 & -503.3 & 985.6 & 346.3 & 443.6 & 152.4 \\
+\midrule
+ZeroShot & \textbf{-505.0} & -425.5 & 926.5 & 139.7 & 397.4 & 106.6 \\
+DomainRand & -551.5 & -427.4 & 422.1 & 148.2 & 406.3 & -0.5 \\
+Concat-theta & -520.4 & -490.3 & 464.9 & 206.2 & 424.1 & 16.9 \\
+HyperNet & -517.0 & \textbf{-383.0} & 383.5 & 163.0 & \textbf{430.6} & 15.4 \\
+\textbf{FiLM-TIC (Ours)} & -545.3 & -506.1 & 531.5 & 275.9 & 411.0 & 33.4 \\
+\textbf{FiLM+Cal (Ours)} & -563.2 & -490.1 & \textbf{928.7} & \textbf{329.3} & 428.4 & 126.6 \\
+\bottomrule
+\end{tabular}}
+\end{table}
