@@ -15,14 +15,14 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
                                   errors="replace", line_buffering=True)
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+PPO_DEVICE = torch.device("cpu")  # SB3 PPO+MlpPolicy is faster on CPU
 
-LOG = open("run_log_quick.txt", "w", encoding="utf-8", buffering=1)
+LOG = open("run_log_quick.txt", "w", encoding="utf-8")
 _print = print
 def log(*args, **kwargs):
     kwargs.pop("flush", None)
     _print(*args, **kwargs, flush=True)
-    kwargs["file"] = LOG
-    _print(*args, **kwargs)
+    _print(*args, **kwargs, file=LOG)
     LOG.flush()
 
 os.makedirs("figures", exist_ok=True)
@@ -87,7 +87,7 @@ def run_env_quick(ek, cfg):
     experts = {}
     expert_perf = {}
     for v in sorted(all_thetas, key=lambda x: abs(x)):
-        ppo = train_expert(cfg, v, DEVICE)
+        ppo = train_expert(cfg, v, PPO_DEVICE)
         mu, sd = eval_ppo(ppo, cfg, v, n_ep=20)
         experts[v] = ppo
         expert_perf[v] = (mu, sd)

@@ -17,15 +17,58 @@ def set_physics(env, cfg, val):
         uw.model.opt.gravity[cfg.get("grav_idx", 2)] = val
     elif p == "mass_scale":
         eid = cfg["env_id"]
-        if eid not in _orig_body_cache:
-            ref = gym.make(eid)
-            _orig_body_cache[eid] = {
-                "mass": ref.unwrapped.model.body_mass.copy(),
-                "inertia": ref.unwrapped.model.body_inertia.copy(),
-            }
-            ref.close()
+        _ensure_orig_cache(eid)
         uw.model.body_mass[:] = _orig_body_cache[eid]["mass"] * val
         uw.model.body_inertia[:] = _orig_body_cache[eid]["inertia"] * val
+
+def _ensure_orig_cache(env_id):
+    """Cache original physics values for scaling parameters."""
+    if env_id not in _orig_body_cache:
+        ref = gym.make(env_id)
+        uw = ref.unwrapped
+        _orig_body_cache[env_id] = {
+            "mass": uw.model.body_mass.copy(),
+            "inertia": uw.model.body_inertia.copy(),
+            "damping": uw.model.dof_damping.copy(),
+            "armature": uw.model.dof_armature.copy(),
+            "friction": uw.model.geom_friction.copy(),
+            "actuator_gear": uw.model.actuator_gear.copy(),
+            "geom_size": uw.model.geom_size.copy(),
+        }
+        ref.close()
+
+def set_multi_physics(env, env_id, params):
+    """Set multiple physics parameters at once.
+    params: list of (param_name, value) tuples.
+    Supported: gravity, mass_scale, friction_scale, damping_scale, armature_scale.
+    """
+    uw = env.unwrapped
+    _ensure_orig_cache(env_id)
+    orig = _orig_body_cache[env_id]
+    for pname, val in params:
+        if pname == "gravity":
+            if hasattr(uw, 'g'):
+                uw.g = val
+            else:
+                uw.model.opt.gravity[2] = val
+        elif pname == "length":
+            uw.l = val
+        elif pname == "mass":
+            uw.m = val
+        elif pname == "mass_scale":
+            uw.model.body_mass[:] = orig["mass"] * val
+            uw.model.body_inertia[:] = orig["inertia"] * val
+        elif pname == "friction_scale":
+            uw.model.geom_friction[:] = orig["friction"] * val
+        elif pname == "damping_scale":
+            uw.model.dof_damping[:] = orig["damping"] * val
+        elif pname == "armature_scale":
+            uw.model.dof_armature[:] = orig["armature"] * val
+        elif pname == "actuator_gear_scale":
+            uw.model.actuator_gear[:] = orig["actuator_gear"] * val
+        elif pname == "geom_size_scale":
+            uw.model.geom_size[:] = orig["geom_size"] * val
+
 
 def make_env(cfg, val=None):
     env = gym.make(cfg["env_id"])

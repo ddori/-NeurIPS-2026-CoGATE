@@ -1,0 +1,881 @@
+\documentclass{article}
+
+% NeurIPS 2026 style
+% Options: [final] for camera-ready, [preprint] for arXiv, no option for anonymous submission
+\usepackage{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{multirow}
+\usepackage{wrapfig}
+\usepackage{amsthm}
+\usepackage{enumitem}
+\newtheorem{definition}{Definition}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\ours}{\textsc{CoGATE}}
+\newcommand{\thetavec}{\boldsymbol{\theta}}
+\newcommand{\ie}{\textit{i.e.}}
+\newcommand{\eg}{\textit{e.g.}}
+
+\title{Compositional Gated Adaptation for Zero-Shot Policy Transfer\\from Axis-Aligned Physics Demonstrations}
+
+\author{Anonymous Author(s)}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We study policy transfer when training data vary one physics parameter at a time but test environments vary several jointly. This is a structured extrapolation problem: the target physics is known, but training support contains only axis-aligned configurations. We propose \ours{}, which adapts a frozen policy with a low-rank update whose gate is a product of one-dimensional functions, one per physics axis. Because the inductive bias matches the training support, each factor can be learned from axis-aligned demonstrations, and unseen combinations are obtained by multiplying the learned factors rather than by querying a joint context network. On MuJoCo locomotion, \ours{} improves zero-shot transfer over parameter concatenation most clearly in environments with larger policy variation, preserves a consistent zero-shot advantage on a harder $d{=}7$ HalfCheetah benchmark, and is more stable on out-of-range HalfCheetah settings. With $20$ target episodes, it reaches the expert reference on the standard tasks with far fewer adaptive parameters. A CP-based residual analysis and a policy-diversity diagnostic explain when this factored bias helps.
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================
+
+Deploying reinforcement-learning policies often involves a known shift in physical parameters between source and target: for example, gravity, mass, friction, damping, or armature in locomotion. Training a separate expert for every parameter combination scales exponentially in the number of axes. We study a more structured regime in which training data cover only $2d{+}1$ axis-aligned configurations, but evaluation requires acting on unseen multi-parameter combinations. Viewed abstractly, this is a systematic generalization problem in continuous control: training reveals how each coordinate acts in isolation, while test time asks for their composition~\citep{lake2018generalization,bahdanau2019closure,keysers2020measuring}.
+
+This regime exposes a sharp limitation of standard conditioning methods. Domain randomization learns one policy that is robust on average, but it does not use the fact that the target parameters are known. Parameter concatenation does condition on $\thetavec$, but because training support lies only on the coordinate axes of the parameter cube, off-axis behavior is underdetermined: a joint network must infer how independently observed effects combine without direct supervision. We study this controlled setting because it isolates the composition problem from perception and parameter-estimation errors.
+
+Our central claim is simple: when the data support is axis-aligned, the conditioner should be axis-factored. \ours{} builds that bias into the adaptation itself. A frozen base policy is augmented with a LoRA update whose gate factorizes across physics dimensions: one 1D factor per axis, multiplied together at test time (Fig.~\ref{fig:overview}). Each factor is learned from axis-aligned data, and unseen multi-axis settings are handled by multiplication rather than by asking a joint context network to extrapolate.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/cogate_overview.pdf}
+\caption{\textbf{\ours{} overview.}
+\textbf{(A)} Training covers only axis-aligned physics configurations; the policy must zero-shot generalize to unseen multi-axis combinations without target-domain rollouts.
+\textbf{(B)} A frozen base policy is augmented with a LoRA update whose gate factors as $g(\thetavec)=\prod_i\sigma_i(\theta_i)$, one sigmoid factor per axis. A multi-axis $\thetavec$ is handled by multiplying learned 1D factors (Sec.~\ref{sec:method}).}
+\label{fig:overview}
+\end{figure}
+
+\textbf{Contributions.}
+(i) We formulate axis-aligned dynamics transfer as a controlled compositional generalization problem and introduce \ours{}, a factored-gating adaptation method that matches this support.
+(ii) We connect the method to a simple CP-style view of policy perturbations, using the multiplicative residual $\varepsilon_{\mathrm{mult}}$ to measure how well oracle behavior decomposes across axes, and we propose policy diversity as a simple pre-test diagnostic.
+(iii) Empirically, \ours{} beats matched joint conditioners most clearly where policy variation is larger, preserves a consistent zero-shot advantage on a harder $d{=}7$ benchmark, and remains parameter-efficient in few-shot adaptation.
+
+% ============================================================
+\section{Related Work and Positioning}
+\label{sec:related}
+% ============================================================
+
+\paragraph{Known dynamics variation: robustness, identification, and adaptation.}
+One common response to dynamics variation is to train a single robust policy $\pi(a\,|\,s)$ by domain randomization~\citep{tobin2017domain,peng2018sim,mehta2020active}. This works when the goal is broad robustness, but it does not use the fact that the target parameters are known at test time. A second line of work estimates latent environment variables from interaction and then conditions a policy as $\pi(a\,|\,s,\hat{\thetavec})$~\citep{yu2017preparing,chebotar2019closing}. Meta-RL methods make a related tradeoff: they infer context from target-domain rollouts and adapt online~\citep{finn2017model,rakelly2019efficient}. Our setting is simpler. We assume $\thetavec$ is already available and ask how to use it well when training data cover only axis-aligned settings.
+
+\paragraph{Context-conditioned policies.}
+When $\thetavec$ is observed, the standard design is a joint conditioner of the form $\pi(a\,|\,s,\thetavec)$, implemented by concatenation, a hypernetwork, or feature-wise modulation~\citep{schaul2015universal,ha2017hypernetworks,perez2018film}. These methods learn a flexible joint map from $\thetavec$ to policy features or weights; for example, FiLM applies $x\mapsto \gamma(\thetavec)\odot x+\beta(\thetavec)$. This is a natural default when the training data densely cover the relevant region of parameter space. In our setting, however, training support is the union of coordinate axes,
+\[
+\Theta_{\mathrm{train}}=\{\thetavec_0\}\cup\{\thetavec_0+\delta e_i : i\in[d],\,\delta\in\Delta_i\},
+\]
+so off-axis combinations are never observed directly. A joint conditioner must therefore extrapolate from axis-aligned supervision to unseen multi-axis combinations. \ours{} differs by building axis-wise composition into the conditioning mechanism itself: each coordinate contributes a 1D gate factor, and multi-axis settings are handled by multiplication rather than by a joint encoder.
+
+\paragraph{Parameter-efficient adaptation.}
+Low-rank adaptation methods such as LoRA replace a full weight update with a structured perturbation, typically $W\mapsto W+AB$ with rank $r\ll \min(d_{\mathrm{in}},d_{\mathrm{out}})$~\citep{hu2022lora}. Dynamic and multi-task variants condition these updates on task information~\citep{liu2024dlplora}. We use the same low-rank parameterization because it keeps adaptation lightweight and separates the question of \emph{what} to condition from \emph{where} to inject it. The novelty here is not LoRA itself, but the axis-factored gate placed on top of the LoRA channels.
+
+\paragraph{Compositional reinforcement learning and systematic generalization.}
+Compositionality in RL has been studied through task algebras, skill composition, and architectures that combine reusable sub-policies or task factors~\citep{nangue2020boolean,van2019composing,todorov2009compositionality,lee2019composing,huang2024policy}. More broadly, systematic-generalization work asks whether models can compose independently observed factors at test time~\citep{lake2018generalization,bahdanau2019closure,keysers2020measuring}. Our problem is different from discrete-skill or entity-goal composition: the task is fixed, the target physics is known, and what must generalize is the composition of \emph{continuous} dynamics changes when supervision is available only one axis at a time.
+
+\paragraph{Positioning.}
+The closest baseline family is joint context conditioning: concatenate or modulate by $\thetavec$ and let a shared network infer off-axis behavior. \ours{} makes a different commitment. It factorizes the conditioner along the same axes that define the training support, then composes those factors at test time. The contribution is therefore not LoRA in isolation, but a support-matched inductive bias for known-physics transfer under axis-aligned supervision.
+
+% ============================================================
+\section{\ours{}: Compositional Gated Adaptation}
+\label{sec:method}
+% ============================================================
+
+\paragraph{Problem setting.}
+We consider a family of MDPs $\mathcal{M}(\thetavec)$ parameterized by physics parameters $\thetavec=(\theta_1,\ldots,\theta_d)\in\Theta\subseteq\mathbb{R}^d$, where each $\theta_i$ controls one physical property. All MDPs share state and action spaces but differ in transition dynamics. Unlike meta-RL, we assume $\thetavec$ is \emph{known} at test time, which fits sim-to-sim transfer and controlled deployment. We observe demonstrations from oracle policies $\pi^*(\thetavec)$ only for single-axis perturbations:
+\begin{equation}
+\Theta_{\text{train}}=\{\thetavec_0\}\cup\{\thetavec_0+\delta\cdot e_i : i\in[d],\,\delta\in\Delta_i\},\qquad |\Theta_{\text{train}}|=2d{+}1,
+\label{eq:train_set}
+\end{equation}
+where $e_i$ is the $i$-th basis vector. Test-time $\thetavec\notin\Theta_{\text{train}}$ varies two or more parameters simultaneously; every individual value was seen, but the \emph{combination} is novel.
+
+\paragraph{Architecture.}
+We first train a base MLP $\pi_{\text{base}}(s)$ via unconditioned BC on pooled training data.
+Each linear layer $W_\ell$ is then augmented with a context-gated LoRA update:
+\begin{equation}
+h_\ell = W_\ell x + \underbrace{(xA_\ell)\odot g_\ell(\thetavec)}_{\text{context-gated LoRA}}\cdot B_\ell,\qquad A_\ell\in\mathbb{R}^{d_{\text{in}}\times r},\; B_\ell\in\mathbb{R}^{r\times d_{\text{out}}}.
+\label{eq:lora}
+\end{equation}
+$B_\ell$ is initialized to zero so the adapted policy equals $\pi_{\text{base}}$ at initialization.
+The \textbf{factored multiplicative gate} is the key design:
+\begin{equation}
+g_\ell(\thetavec) \;=\; \prod_{i=1}^{d}\sigma\!\big(w_{\ell,i}\theta_i+b_{\ell,i}\big)\;\in\;\mathbb{R}^r,
+\label{eq:factored_gate}
+\end{equation}
+where $w_{\ell,i},b_{\ell,i}\in\mathbb{R}^r$ are learnable and $\sigma$ is the sigmoid. Each factor depends on a single $\theta_i$.
+Training freezes the base and updates only $\{A_\ell,B_\ell,w_{\ell,i},b_{\ell,i}\}$ on the same multi-environment data, now conditioned on $\thetavec$. Transfer is either \emph{zero-shot} (just input $\thetavec_{\text{new}}$) or \emph{few-shot} (fine-tune gates+LoRA on $20$ target episodes). See Appendix~\ref{app:impl} for optimizer, schedule, and parameter counts.
+
+\paragraph{Why factored gates generalize: CP decomposition.}
+Let $\Delta\pi^*(s;\thetavec)=\pi^*(s;\thetavec)-\pi^*(s;\thetavec_0)$ be the oracle perturbation from changing $\thetavec$. We define the \emph{multiplicative separability residual}:
+\begin{equation}
+\varepsilon_{\mathrm{mult}} \;=\; \min_{\{f_k,h_{i,k}\}}\frac{\mathbb{E}_{s,\thetavec}\!\left[\left\|\Delta\pi^*(s;\thetavec)-\sum_{k=1}^{r}f_k(s)\prod_{i=1}^{d}h_{i,k}(\theta_i)\right\|^2\right]}{\mathbb{E}_{s,\thetavec}\!\left[\|\Delta\pi^*(s;\thetavec)\|^2\right]}.
+\label{eq:mult_sep}
+\end{equation}
+This residual measures how well the oracle perturbation can be written as a sum of products of 1D functions, one per physics axis. Eq.~\ref{eq:factored_gate} realizes this structure: each LoRA channel contributes a state-dependent term, and the gate supplies a product of scalar functions of the individual coordinates of $\thetavec$.
+
+\begin{proposition}[Compositional error decomposition]\label{prop:comp}
+Let $\pi_{\mathrm{CG}}$ be the \ours{} policy trained on $\Theta_{\mathrm{train}}$. Under assumptions A1--A3 in Appendix~\ref{app:prop_proof}, the expected squared deviation from the oracle, under the evaluation distribution on $(s,\thetavec)$, satisfies
+\begin{equation}
+\mathbb{E}_{s,\thetavec}\!\left[\|\pi_{\mathrm{CG}}(s;\thetavec)-\pi^*(s;\thetavec)\|^2\right]\;\le\;\underbrace{2\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}_{s,\thetavec}\!\left[\|\Delta\pi^*\|^2\right]}_{\text{non-decomposable}}\;+\;\underbrace{2\varepsilon_{\mathrm{rank}}}_{\text{representational}}.
+\label{eq:bound}
+\end{equation}
+The term $\varepsilon_{\mathrm{rank}}$ collects approximation and optimization errors of the base policy and the low-rank adapter. The full expression and proof are in Appendix~\ref{app:prop_proof}.
+\end{proposition}
+
+We read Prop.~\ref{prop:comp} as a description of the model class, not as a tight generalization guarantee. In the simplest $d{=}2$ picture, training covers a cross in $(\theta_1,\theta_2)$-space and testing asks about an off-axis point, for example on the diagonal. Concat has to rely on a joint network to infer the behavior at such a point, while \ours{} learns one function per axis and combines them by multiplication. Empirical values of $\varepsilon_{\mathrm{mult}}$ and its additive counterpart $\varepsilon_{\mathrm{sep}}$ (the same quantity with the product replaced by a sum) are reported in Appendix~\ref{app:separability}.
+
+% ============================================================
+\section{Experimental Setup}
+\label{sec:experiments}
+% ============================================================
+
+\textbf{Tasks and split.}
+We evaluate on four MuJoCo locomotion tasks: HalfCheetah, Ant, Hopper, and Walker2d. Each task varies the same $d{=}5$ physics scalars (gravity, mass, friction, damping, armature). Training uses the $2d{+}1{=}11$ axis-aligned configurations from Eq.~\ref{eq:train_set}; evaluation uses $13$ held-out multi-axis configurations ($10$ two-axis and $3$ three-axis). Parameter ranges are listed in Appendix~\ref{app:impl}, Table~\ref{tab:params}.
+
+\textbf{Experts and demonstrations.}
+We train one PPO expert per configuration. We collect $50$ expert episodes per training configuration for behavior cloning and use $20$ target episodes for few-shot adaptation. Full optimizer settings and training budgets are in Appendix~\ref{app:impl}.
+
+\textbf{Comparison protocol.}
+Expert quality is not uniform across environments: Ant and Walker2d use under-trained PPO experts. We therefore treat the matched BC-vs.-BC comparison under a shared demonstration pool as the main empirical test of the paper's claim, and report DR only as a contextual RL baseline because its compute budget and training objective differ.
+
+\textbf{Baselines.}
+\begin{itemize}[leftmargin=*, itemsep=0.5pt, topsep=1pt]
+\item \textbf{Concat}: $\pi(a\,|\,s,\thetavec)$ with $\thetavec$ appended to input, same 3-layer backbone.
+\item \textbf{FiLM/TIDE}~\citep{perez2018film}: affine feature modulation with a joint context encoder.
+\item \textbf{LoRA}: source-only LoRA ($r{=}4$) without $\thetavec$; needs few-shot.
+\item \textbf{Domain Rand.\ (DR)}: single PPO policy trained with uniform config sampling ($2$ to $4\!\times\!10^6$ steps); no $\thetavec$ input.
+\item \textbf{Full-FT}: full few-shot fine-tuning of the base network.
+\item \textbf{Oracle}: PPO expert trained directly on each target.
+\end{itemize}
+All BC methods share a 3-layer MLP with hidden size $256$, LayerNorm, and residual connections. Zero-shot applies $\thetavec_{\text{test}}$ directly, while few-shot fine-tunes on the $20$ target episodes for $30$ epochs. We report returns averaged over $20$ evaluation episodes per configuration.
+
+% ============================================================
+\section{Results}
+\label{sec:results}
+% ============================================================
+
+We ask four empirical questions. The central one is whether a support-matched factorization helps more than a standard joint conditioner under the same demonstrations. The remaining questions ask whether the same picture persists as the number of physics axes grows, whether the advantage becomes clearer on harder compositions, and whether the factored gate behaves differently outside the training range. We use Concat as the main matched baseline throughout; DR is reported separately because it uses a different RL budget.
+
+\subsection{Standard \texorpdfstring{$d{=}5$}{d=5} benchmark}
+\label{sec:d5}
+
+The standard $d{=}5$ benchmark tests the core claim under the canonical setup. The pattern is intentionally not uniform across environments, and that heterogeneity is part of the result: \ours{} beats Concat substantially on HalfCheetah and Ant, but Concat is the better model on Hopper and Walker2d. This environment-level split is the real finding, not a benchmark-wide dominance claim, and we relate it to policy diversity in Sec.~\ref{sec:analysis}.
+
+\begin{table}[t]
+\centering
+\caption{Zero-shot \%oracle on unseen multi-axis $d{=}5$ combinations. Mean over $13$ test configs; $3$-seed means with std where available (Appendix~\ref{app:multiseed}). \textbf{Bold} marks the best matched-BC score per environment. Concat is the main matched baseline; DR is shown for context only because it uses a different RL compute budget.}
+\label{tab:zeroshot}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & HalfCheetah-5D & Ant-5D & Hopper-5D & Walker2d-5D \\
+\midrule
+Oracle & 100 & 100 & 100 & 100 \\
+\midrule
+\ours{}-r8 (ours) & \textbf{73.2\,$\pm$\,2.2} & \textbf{89.9}$^\dagger$ & 55.8\,$\pm$\,7.9 & 67.2\,$\pm$\,3.3 \\
+Concat & 38.5\,$\pm$\,2.5 & 67.1 & \textbf{67.2\,$\pm$\,5.7} & \textbf{77.5\,$\pm$\,12.3} \\
+FiLM/TIDE & $-12.5$ & 65.6 & 34.8 & 41.1 \\
+Domain Rand. (RL) & 65.9 & \emph{184.8} & 87.0 & \emph{148.3} \\
+\bottomrule
+\end{tabular}
+\flushleft\footnotesize $^\dagger$ Ant is single-seed due to compute: per-config PPO oracles use $2\times 10^6$ steps (Appendix~\ref{app:multiseed}). DR exceeds $100\%$ on Ant and Walker2d because those PPO experts are under-trained and DR uses a different RL budget. BC comparisons share a demonstration pool; raw returns are in Appendix~\ref{app:efficiency}.
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Few-shot \%oracle after $20$ target episodes ($30$ epochs). Adapt.\ params $=$ parameters updated during few-shot. $^\dagger$ starts from the RL-trained DR policy (SB3 default arch).}
+\label{tab:fewshot}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Method & Adapt. & HalfCheetah & Ant & Hopper & Walker2d \\
+       & Params & & & & \\
+\midrule
+Oracle & -- & 100 & 100 & 100 & 100 \\
+\midrule
+\ours{}-r8 (ours) & 12.7K & \textbf{100.7\,$\pm$\,1.7} & 105 & \textbf{95.5\,$\pm$\,2.7} & 99.0\,$\pm$\,1.0 \\
+LoRA-r4         & 6.2K  & 101 & 105 & 98 & \textbf{99} \\
+Concat+FS       & 141K  & 100.0\,$\pm$\,0.7 & \textbf{105} & 92.6\,$\pm$\,1.6 & \textbf{99.6\,$\pm$\,1.1} \\
+Full-FT         & 137K  & 101 & 106 & 95 & 98 \\
+DR+LoRA-r8$^\dagger$ & 2.2K & 99 & 106 & 87 & 95 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tables~\ref{tab:zeroshot} and~\ref{tab:fewshot} support a specific claim, not a benchmark-wide dominance story. In zero-shot transfer, \ours{} beats Concat by $+34.7$pp on HalfCheetah (3 seeds, Appendix~\ref{app:multiseed}) and $+22.8$pp on Ant (reported as single-seed due to compute: training oracles here cost $2\times 10^6$ PPO steps per configuration), while on Hopper and Walker2d Concat is the better model by $11.4$pp and $10.3$pp respectively. We do not frame this as benchmark-wide dominance: the environment-level split between the two regimes is the substantive finding, and Sec.~\ref{sec:analysis} explains when each regime applies. In few-shot adaptation, the architectural gap mostly closes, but \ours{} reaches the expert reference with far fewer adaptive parameters than Full-FT and Concat+FS. Because Ant and Walker2d use under-trained PPO experts, values above $100\%$ should be read as exceeding the chosen expert reference, not as beating the true optimum. DR remains a strong RL baseline, but it does not provide target-specific adaptation.
+
+\subsection{Scaling to \texorpdfstring{$d{=}7$}{d=7} physics parameters}
+\label{sec:d7}
+
+The standard benchmark fixes $d{=}5$, so we next ask whether the same inductive bias becomes more useful as the number of axes grows. We extend HalfCheetah to $d{=}7$ by adding actuator-gear scale and geometry-size scale, train $15$ axis-aligned experts, and evaluate on $26$ unseen combinations.
+
+\begin{table}[h]
+\centering
+\caption{HalfCheetah-$d{=}7$ zero-shot and few-shot \%oracle (mean$\pm$std over $3$ BC seeds; experts shared).}
+\label{tab:d7}
+\small
+\begin{tabular}{lccccc}
+\toprule
+ & & \multicolumn{2}{c}{2-axis ($21$ configs)} & \multicolumn{2}{c}{3-axis ($5$ configs)} \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6}
+Method & Adapt. Params & Zero \%Orc & Few \%Orc & Zero \%Orc & Few \%Orc \\
+\midrule
+Oracle               & --     & 100.0 & --  & 100.0 & --  \\
+\midrule
+\ours{}-r8 (ours)    & 12.9K  & $\mathbf{67.7}\pm\mathbf{4.6}$ & $101.8\pm1.2$ & $\mathbf{29.0}\pm\mathbf{5.6}$ & $\mathbf{103.1}\pm\mathbf{0.9}$ \\
+Factored-FiLM        & 298K   & $52.5\pm4.5$ & $98.9\pm0.9$ & $25.1\pm1.0$ & $102.7\pm3.4$ \\
+Concat               & 141K   & $36.6\pm5.3$ & $99.5\pm0.3$ & $15.1\pm4.8$ & $99.0\pm2.2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:d7} is the cleanest positive result in the paper: across all three seeds and both 2-axis and 3-axis splits, the zero-shot ordering is consistently \ours{} $>$ Factored-FiLM $>$ Concat. On the 2-axis test set, the means are $67.7\pm4.6\%$, $52.5\pm4.5\%$, and $36.6\pm5.3\%$ of the expert reference. On 3-axis test configurations all three methods drop, but \ours{} remains ahead of both baselines.
+
+A useful detail is that \ours{} wins \emph{while using roughly $23\times$ fewer adaptive parameters}: $12.9$K for \ours{}, $141$K for Concat, and $298$K for Factored-FiLM. The result is therefore not explained by adapter capacity. We read it as evidence that the axis-factored \emph{gate form} is the operative ingredient in the harder $d{=}7$ composition regime, with Factored-FiLM serving as a structured but capacity-heavier comparison. After few-shot calibration, all three methods are near the expert reference, so the $d{=}7$ difference is concentrated in zero-shot transfer and parameter efficiency.
+
+\subsection{Extrapolation beyond the training range}
+\label{sec:extrap}
+
+Finally, we ask whether the factored gate behaves differently outside the range seen during training. We test HalfCheetah-5D on settings where one or more coordinates move beyond the training values.
+
+\begin{table}[h]
+\centering
+\caption{Extrapolation on HalfCheetah-5D. $^\dagger$ marks configurations where Concat has negative-return failures. Full per-config results are in Appendix~\ref{app:extrap}.}
+\label{tab:extrap_main}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Config & \ours{} zero & \ours{} few & Concat zero & Concat few \\
+\midrule
+mas$=1.6^\dagger$                   & \textbf{109} & 100 & $-0.5$ & 100 \\
+gra$=-4$,\,mas$=1.3^\dagger$       & \textbf{88}  & \textbf{105} & $-16$  & 100 \\
+fri$=3.0$                           & \textbf{104} & \textbf{154} & 74     & 136 \\
+gra$=-18$                           & \textbf{60}  & \textbf{105} & 52     & 101 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\ours{} and Concat behave similarly on several extrapolation settings, but a qualitative difference appears on the hardest ones: Concat has negative returns on $2/9$ configurations, while \ours{} does not. A likely reason is that the factored sigmoid gate saturates outside the training range and keeps the modulation bounded. We read this as a robustness observation, not a formal guarantee. Actions are clipped to the environment bound $[-1,1]$ for every method in every reported result, so Concat's negative returns reflect bad action \emph{sequences} inside the valid range, not unbounded network outputs; adding an extra clipping layer to Concat does not fix this.
+
+% ============================================================
+\section{Analysis}
+\label{sec:analysis}
+% ============================================================
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figures/policy_diversity_vs_advantage.pdf}
+\caption{Policy diversity and zero-shot advantage over Concat on the four PPO-expert environments. The sample is too small for a precise quantitative claim, so we use this figure as a qualitative guide.}
+\label{fig:diversity}
+\end{figure}
+
+\paragraph{When does compositional transfer help? Policy diversity.}
+\ours{}'s advantage over Concat depends on the environment. When physics changes lead to visibly different behaviors, the factored gate helps more; when the policies remain similar, a joint conditioner is often enough. We summarize this trend with \emph{policy diversity}, the average pairwise action difference between the training experts on shared states. This quantity can be computed before any test evaluation, so we treat it as a simple diagnostic rather than a calibrated predictor. Quantitative details are in Appendix~\ref{app:diversity}.
+
+\paragraph{Where do the gains come from? 2-axis vs.\ 3-axis.}
+On HalfCheetah-5D, the gap is already large on 2-axis combinations and becomes larger on 3-axis combinations, where the test configurations are farther from the axis-aligned training points. Figure~\ref{fig:perconfig} makes this concrete: \ours{}-r8 wins $12/13$ test configurations, with the largest margin on the $3$-axis cases. Few-shot closes this gap on all configurations, suggesting that the main challenge is zero-shot composition rather than post-adaptation capacity.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/per_config_heatmap.pdf}
+\caption{Per-configuration zero-shot on HalfCheetah-5D. Top: \ours{}-r8. Middle: Concat. Bottom: advantage (pp). Red dotted line separates $2$-axis (left, $10$ configs) from $3$-axis (right, $3$ configs) test combinations. \ours{} wins $12/13$, with the largest relative gap on $3$-axis configs.}
+\label{fig:perconfig}
+\end{figure}
+
+\paragraph{Gate composition matters at sufficient rank.}
+We ablate the gate structure on HalfCheetah-5D at rank $r{=}8$ (Table~\ref{tab:gate_r8}). The multiplicative factored gate gives the best zero-shot performance, especially on 3-axis combinations. At low rank ($r{=}4$), the three variants are closer (Appendix~\ref{app:ablations}). Few-shot is similar across gate types, so this design choice mainly affects zero-shot transfer.
+
+\begin{table}[h]
+\centering
+\caption{Gate-composition ablation on HalfCheetah-5D at $r{=}8$ ($13$ test configs, oracle avg $=1198$). Few-shot is robust; zero-shot strongly favors factored multiplicative. Low-rank ($r{=}4$) version in Appendix~\ref{app:ablations}.}
+\label{tab:gate_r8}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{Zero-shot (\%Oracle)} & \multicolumn{3}{c}{Few-shot (\%Oracle)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Configurations & Factored & Additive & Joint & Factored & Additive & Joint \\
+\midrule
+All (13) & \textbf{84.1} & 68.9 & 79.4 & \textbf{101.2} & 101.0 & \textbf{103.3} \\
+2-axis (10) & \textbf{87.8} & 77.1 & 84.5 & 101.5 & 101.2 & \textbf{103.8} \\
+3-axis (3) & \textbf{72.0} & 41.3 & 62.0 & 100.2 & 100.4 & \textbf{102.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Does oracle behavior actually look multiplicative?}
+The CP view is not only post-hoc motivation. Across all four environments, the oracle perturbation is fit much better by a multiplicative factorization than by an additive one: the multiplicative residual $\varepsilon_{\mathrm{mult}}$ is smaller than $\varepsilon_{\mathrm{sep}}$ by more than an order of magnitude in every environment (ratios $14\times$ on Ant up to $60\times$ on Hopper; Table~\ref{tab:sep}). This does \emph{not} by itself predict which environment benefits most from \ours{} (policy diversity is the more useful pre-test diagnostic for that), but it shows that the multiplicative model class is a much better fit to how oracle behavior varies across physics axes on these environments.
+
+\begin{table}[t]
+\centering
+\caption{Separability residuals alongside policy diversity and \ours{} zero-shot \%oracle. Residuals are much smaller for the multiplicative fit than for the additive one. \%Orc values are $3$-seed means from Table~\ref{tab:zeroshot} (Ant is single-seed).}
+\label{tab:sep}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Environment & $\varepsilon_{\mathrm{sep}}$ & $\varepsilon_{\mathrm{mult}}^{r=8}$ & Policy Div. & \ours{}\,\%Orc \\
+\midrule
+HalfCheetah & 2.11 & 0.11 & 1.547 & 73.2 \\
+Ant         & 2.38 & 0.17 & 0.878 & 89.9 \\
+Walker2d    & 2.40 & 0.12 & 0.827 & 67.2 \\
+Hopper      & 2.39 & 0.04 & 0.259 & 55.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Is the CP explanation at the right scale?}
+To check that the CP view is not merely qualitative, we partially instantiate Proposition~\ref{prop:comp} on the evaluated environments (Table~\ref{tab:instantiation}). The CP residual term is consistently much smaller than the additive surrogate, which supports the claim that multiplicative structure is the more relevant explanatory quantity. We do \emph{not} read this as a tight guarantee, because the representational term $\varepsilon_{\mathrm{rank}}$ is not directly estimated.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Partial instantiation of Prop.~\ref{prop:comp} at $d{=}5,r{=}8$. We measure the CP residual term $2\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}[\|\Delta\pi^*\|^2]$ and compare it with the additive surrogate. This supports the claim that the CP residual is the more relevant explanatory quantity on the four evaluated environments, but by itself it does \emph{not} certify that the full bound is tight, because $\varepsilon_{\mathrm{rank}}$ is not directly estimated.}
+\label{tab:instantiation}
+\begin{tabular}{lccccc}
+\toprule
+Environment & $\varepsilon_{\mathrm{mult}}$ & $\varepsilon_{\mathrm{sep}}$ & $\mathbb{E}[\|\Delta\pi^*\|^2]$ & $2\varepsilon_{\mathrm{mult}}\mathbb{E}[\cdot]$ & $2\varepsilon_{\mathrm{sep}}\mathbb{E}[\cdot]$ \\
+\midrule
+HalfCheetah-5D & $0.114$ & $2.113$ & $2.33$ & $\mathbf{0.53}$ & $9.85$ \\
+Ant-5D         & $0.173$ & $2.376$ & $0.76$ & $\mathbf{0.26}$ & $3.61$ \\
+Hopper-5D      & $0.035$ & $2.391$ & $0.14$ & $\mathbf{0.010}$ & $0.67$ \\
+Walker2d-5D    & $0.124$ & $2.404$ & $0.79$ & $\mathbf{0.20}$ & $3.80$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{How parameter-efficient is few-shot adaptation?}
+The few-shot story is not only that \ours{} reaches the expert reference; it does so with far fewer trainable parameters than standard adaptation baselines (Table~\ref{tab:param_eff}). This matters because the method is meant to add a compositional inductive bias without turning target adaptation into full-network retraining.
+
+\begin{table}[t]
+\centering
+\caption{Adaptation-parameter efficiency on HalfCheetah-5D few-shot. \ours{} matches or exceeds alternatives with $11$ to $22\times$ fewer adaptive parameters.}
+\label{tab:param_eff}
+\small
+\begin{tabular}{lccc}
+\toprule
+Method & Adapt. params & \%Oracle & Zero-shot? \\
+\midrule
+\ours{}-r4     & 6{,}360   & 101.9 & \checkmark \\
+\ours{}-r8     & 12{,}720  & 103.0 & \checkmark \\
+LoRA-r4        & 6{,}200   & 101.4 & -- \\
+Concat+FS      & 138{,}243 & 99.8  & \checkmark$^\dagger$ \\
+Full-FT        & 137{,}474 & 100.9 & -- \\
+DR+LoRA-r8$^\ddagger$  & 2{,}232 & 98.7 & -- \\
+\bottomrule
+\end{tabular}\\[2pt]
+{\footnotesize $^\dagger$ Concat supports zero-shot but reaches only $38.8\%$ of oracle. $^\ddagger$ DR base (PPO, 2 to 4M steps).}
+\end{table}
+
+\paragraph{Where does the advantage disappear? Low-dimensional transfer.}
+In the simpler $d{=}2$ setting, \ours{} and Concat+FS are already comparable after few-shot calibration (Appendix~\ref{app:2d}): on Hopper and HalfCheetah the two are nearly identical, and even on Walker2d the difference is modest relative to the high-dimensional zero-shot gaps. This is consistent with the paper's main message: the benefit of factored gating is not that it always dominates, but that it becomes more relevant as the composition problem becomes harder.
+Replacing the per-axis affine-sigmoid gate with a per-axis MLP also gives no consistent gain (Appendix~\ref{app:ablations}), which suggests that \ours{} benefits from the factorized multiplicative form rather than from hidden gate capacity.
+
+\paragraph{How should DR be interpreted?}
+The DR entries in Table~\ref{tab:zeroshot} are useful context, but they should not be read as a matched comparison to the BC-based methods. On Ant and Walker2d, DR exceeds $100\%$ of the oracle reference because the per-config PPO oracles are under-trained relative to the DR baseline. On those environments, DR is trained with a different RL objective and effectively more favorable compute than the per-config oracles; Appendix~\ref{app:efficiency} reports the raw-return comparison. The BC comparison is unaffected, because \ours{}, Concat, and FiLM/TIDE all share the same demonstration ceiling.
+On Ant especially, the per-config oracles at $2\times 10^6$ PPO steps are visibly under-trained relative to the $4\times 10^6$-step DR policy (raw returns in Appendix~\ref{app:efficiency}, Table~\ref{tab:dr_raw}). Table~\ref{tab:zeroshot}'s DR entries should therefore be read as robustness under extra compute, not as evidence that DR is the stronger modeling choice for the axis-aligned transfer problem we study.
+
+\paragraph{Limitations and Takeaway.}
+Our main claim remains a matched BC-vs.-BC comparison under a shared axis-aligned expert bank; we do not show that \ours{} beats compute-matched RL from scratch, and the empirical scope is intentionally limited to known physics parameters, state observations, and MuJoCo locomotion. The method is also environment-dependent: it helps most when policy variation across physics settings is large, and less when the policies remain close. Within that scope, the takeaway is precise: when the target physics is known but supervision is axis-aligned, the right place to encode composition is in the conditioner itself. \ours{} implements that idea with axis-factored gated LoRA, yielding better zero-shot composition where the problem is actually hard.
+
+% ============================================================
+% References
+% ============================================================
+
+\clearpage
+
+\bibliographystyle{plainnat}
+
+\begin{thebibliography}{20}
+
+\bibitem[Bahdanau et~al.(2019)]{bahdanau2019closure}
+D.~Bahdanau, S.~Murty, M.~Noukhovitch, T.~H. Nguyen, H.~de~Vries, and A.~Courville.
+\newblock Systematic generalization: What is required and can it be learned?
+\newblock In \emph{ICLR}, 2019.
+
+\bibitem[Chebotar et~al.(2019)]{chebotar2019closing}
+Y.~Chebotar, A.~Handa, V.~Makoviychuk, M.~Macklin, J.~Issac, N.~Ratliff, and D.~Fox.
+\newblock Closing the sim-to-real loop: Adapting simulation randomization with real world experience.
+\newblock In \emph{ICRA}, 2019.
+
+\bibitem[Finn et~al.(2017)]{finn2017model}
+C.~Finn, P.~Abbeel, and S.~Levine.
+\newblock Model-agnostic meta-learning for fast adaptation of deep networks.
+\newblock In \emph{ICML}, 2017.
+
+\bibitem[Ha et~al.(2017)]{ha2017hypernetworks}
+D.~Ha, A.~Dai, and Q.~V. Le.
+\newblock Hypernetworks.
+\newblock In \emph{ICLR}, 2017.
+
+\bibitem[Hu et~al.(2022)]{hu2022lora}
+E.~J. Hu, Y.~Shen, P.~Wallis, Z.~Allen-Zhu, Y.~Li, S.~Wang, L.~Wang, and W.~Chen.
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock In \emph{ICLR}, 2022.
+
+\bibitem[Zhou et~al.(2024)]{huang2024policy}
+A.~Zhou, V.~Kumar, C.~Finn, and A.~Rajeswaran.
+\newblock Policy architectures for compositional generalization in control.
+\newblock In \emph{Proceedings of the Reinforcement Learning Conference (RLC)}, 2024.
+
+\bibitem[Keysers et~al.(2020)]{keysers2020measuring}
+D.~Keysers, N.~Sch\"arli, N.~Scales, H.~Buisman, D.~Furrer, S.~Kashubin, N.~Momchev, D.~Sinopalnikov, L.~Stafiniak, T.~Tihon, D.~Tsarkov, X.~Wang, M.~van~Zee, and O.~Bousquet.
+\newblock Measuring compositional generalization: A comprehensive method on realistic data.
+\newblock In \emph{ICLR}, 2020.
+
+\bibitem[Lake \& Baroni(2018)]{lake2018generalization}
+B.~M. Lake and M.~Baroni.
+\newblock Generalization without systematicity: On the compositional skills of sequence-to-sequence recurrent networks.
+\newblock In \emph{ICML}, 2018.
+
+\bibitem[Lee et~al.(2019)]{lee2019composing}
+Y.~Lee, S.-H. Sun, S.~Somasundaram, E.~S. Hu, and J.~J. Lim.
+\newblock Composing complex skills by learning transition policies.
+\newblock In \emph{ICLR}, 2019.
+
+\bibitem[Liu et~al.(2024)]{liu2024dlplora}
+Z.~Liu, X.~Wang, and J.~Zhang.
+\newblock {DLP-LoRA}: Dynamic lightweight plugin {LoRA} for multi-task learning.
+\newblock \emph{arXiv preprint}, 2024.
+
+\bibitem[Mehta et~al.(2020)]{mehta2020active}
+B.~Mehta, M.~Diaz, F.~Golemo, C.~J. Pal, and L.~Paull.
+\newblock Active domain randomization.
+\newblock In \emph{CoRL}, 2020.
+
+\bibitem[Nangue~Tasse et~al.(2020)]{nangue2020boolean}
+G.~Nangue~Tasse, S.~James, and B.~Rosman.
+\newblock A {B}oolean task algebra for reinforcement learning.
+\newblock In \emph{NeurIPS}, 2020.
+
+\bibitem[Peng et~al.(2018)]{peng2018sim}
+X.~B. Peng, M.~Andrychowicz, W.~Zaremba, and P.~Abbeel.
+\newblock Sim-to-real transfer of robotic control with dynamics randomization.
+\newblock In \emph{ICRA}, 2018.
+
+\bibitem[Perez et~al.(2018)]{perez2018film}
+E.~Perez, F.~Strub, H.~de~Vries, V.~Dumoulin, and A.~Courville.
+\newblock {FiLM}: Visual reasoning with a general conditioning layer.
+\newblock In \emph{AAAI}, 2018.
+
+\bibitem[Rakelly et~al.(2019)]{rakelly2019efficient}
+K.~Rakelly, A.~Zhou, C.~Finn, S.~Levine, and D.~Quillen.
+\newblock Efficient off-policy meta-reinforcement learning via probabilistic context variables.
+\newblock In \emph{ICML}, 2019.
+
+\bibitem[Schaul et~al.(2015)]{schaul2015universal}
+T.~Schaul, D.~Horgan, K.~Gregor, and D.~Silver.
+\newblock Universal value function approximators.
+\newblock In \emph{ICML}, 2015.
+
+\bibitem[Schulman et~al.(2017)]{schulman2017proximal}
+J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov.
+\newblock Proximal policy optimization algorithms.
+\newblock \emph{arXiv preprint arXiv:1707.06347}, 2017.
+
+\bibitem[Tobin et~al.(2017)]{tobin2017domain}
+J.~Tobin, R.~Fong, A.~Ray, J.~Schneider, W.~Zaremba, and P.~Abbeel.
+\newblock Domain randomization for transferring deep neural networks from simulation to the real world.
+\newblock In \emph{IROS}, 2017.
+
+\bibitem[Todorov(2009)]{todorov2009compositionality}
+E.~Todorov.
+\newblock Compositionality of optimal control laws.
+\newblock In \emph{NeurIPS}, 2009.
+
+\bibitem[Van~Niekerk et~al.(2019)]{van2019composing}
+B.~Van~Niekerk, S.~James, A.~Earle, and B.~Rosman.
+\newblock Composing value functions in reinforcement learning.
+\newblock In \emph{ICML}, 2019.
+
+\bibitem[Yu et~al.(2017)]{yu2017preparing}
+W.~Yu, J.~Tan, C.~K. Liu, and G.~Turk.
+\newblock Preparing for the unknown: Learning a universal policy with online system identification.
+\newblock In \emph{RSS}, 2017.
+
+\end{thebibliography}
+
+
+% ============================================================
+\appendix
+% ============================================================
+
+\section{Separability analysis: \texorpdfstring{$\varepsilon_{\mathrm{mult}}$ vs.\ $\varepsilon_{\mathrm{sep}}$}{epsilon mult vs epsilon sep}}
+\label{app:separability}
+
+\begin{definition}[Additive separability residual]\label{def:sep}
+With $\Delta\pi^*(s;\thetavec)=\pi^*(s;\thetavec)-\pi^*(s;\thetavec_0)$,
+\begin{equation}
+\varepsilon_{\mathrm{sep}}=\min_{f_1,\ldots,f_d}\frac{\mathbb{E}_{s,\thetavec}\!\left[\left\|\Delta\pi^*(s;\thetavec)-\sum_i f_i(s;\theta_i)\right\|^2\right]}{\mathbb{E}_{s,\thetavec}\!\left[\|\Delta\pi^*(s;\thetavec)\|^2\right]}.
+\label{eq:sep}
+\end{equation}
+\end{definition}
+
+Any additive decomposition is a rank-$d$ CP decomposition with degenerate single-variable factors, so $\varepsilon_{\mathrm{mult}}\le\varepsilon_{\mathrm{sep}}$. Table~\ref{tab:sep} reports fitted values; the fitting protocol follows.
+
+\paragraph{Fitting protocol.} We fit both residuals on $500$ shared reference states per environment by gradient descent on $\{f_k,h_{i,k}\}$ (Adam, lr $10^{-2}$, cosine schedule, $3{,}000$ steps; Appendix~\ref{app:impl}). $f_k(s)$ is parameterized as a learnable per-observation vector and $h_{i,k}(\theta_i)=\sigma(w_{ik}\theta_i+b_{ik})$, mirroring the \ours{} gate.
+
+\paragraph{Additional observation.} Main-text Table~\ref{tab:sep} reports the per-environment fitted residuals. Per-configuration $\varepsilon$ values do \emph{not} correlate with per-configuration \ours{} performance (Pearson $r{=}0.02$, $p{=}0.90$, $n{=}52$): the practically useful predictor is policy diversity (Appendix~\ref{app:diversity}), not the residual itself.
+
+% ============================================================
+\section{Proof of Proposition~\ref{prop:comp}}
+\label{app:prop_proof}
+
+\paragraph{Assumptions.}
+\begin{itemize}[leftmargin=*, itemsep=1pt, topsep=1pt]
+\item \textbf{(A1) Base matching.} $\mathbb{E}_s[\|\pi_{\mathrm{base}}(s)-\pi^*(s;\thetavec_0)\|^2]\le\varepsilon_{\mathrm{base}}$.
+\item \textbf{(A2) Sigmoid family fit.} The optimal 1D CP factors $h_{i,k}^\star$ (minimizers of Eq.~\ref{eq:mult_sep}) are approximable by an affine-sigmoid family up to $\mathbb{E}_{\theta_i}[(h_{i,k}^\star(\theta_i)-\alpha_{i,k}\sigma(w_{i,k}\theta_i+b_{i,k}))^2]\le\varepsilon_{\mathrm{sig}}$ for some $(w_{i,k},b_{i,k},\alpha_{i,k})$.
+\item \textbf{(A3) Training optimization.} Training reaches the empirical minimum on $\Theta_{\mathrm{train}}$ up to $\varepsilon_{\mathrm{opt}}$.
+\end{itemize}
+We also assume $\Theta\subset\mathbb{R}^d$ is compact and set $M:=\max_{i,k}\max(\|h_{i,k}^\star\|_\infty,|\alpha_{i,k}|)<\infty$.
+
+\paragraph{Full statement.} Under (A1), (A2), (A3),
+\begin{equation*}
+\mathbb{E}_{s,\thetavec}[\|\pi_{\mathrm{CG}}(s;\thetavec)-\pi^*(s;\thetavec)\|^2]\;\le\;2\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}_{s,\thetavec}[\|\Delta\pi^*\|^2]\;+\;2\varepsilon_{\mathrm{rank}},
+\end{equation*}
+with $\varepsilon_{\mathrm{rank}}=3(\varepsilon_{\mathrm{base}}+S\,C_{A,B}\,r\,d^2\,M^{2(d-1)}\,\varepsilon_{\mathrm{sig}}+\varepsilon_{\mathrm{opt}})$, $C_{A,B}=\max_\ell\|A_\ell\|^2\|B_\ell\|^2$, and $S=\mathbb{E}_s\|s\|^2$ (both finite on any trained checkpoint).
+
+\paragraph{Proof sketch.} The proof splits the error into two parts: a CP residual term, which depends on how well the oracle perturbation decomposes across axes, and a representational term, which collects base-policy, sigmoid-fit, and optimization errors.
+
+\begin{proof}
+Throughout, the bounds are first established pointwise on $(s,\thetavec)$ and only then averaged. No independence assumption between $s$ and $\thetavec$ is used; the joint distribution $\rho(s,\thetavec)$ is arbitrary as long as $\mathbb{E}_s\|s\|^2<\infty$ and $\Theta$ is compact. Here $\mathbb{E}_{\theta_i}$ denotes the marginal induced by the same evaluation distribution $\rho(s,\thetavec)$ used in Eq.~\ref{eq:mult_sep}.
+
+Let $\{f_k^\star,h_{i,k}^\star\}_{k=1}^r$ be the population minimizers of Eq.~\ref{eq:mult_sep} and
+\[\Delta\widehat{\pi}_r(s;\thetavec):=\sum_{k=1}^r f_k^\star(s)\,\prod_{i=1}^d h_{i,k}^\star(\theta_i).\]
+By definition of $\varepsilon_{\mathrm{mult}}$ (Eq.~\ref{eq:mult_sep}),
+\begin{equation}
+\mathbb{E}_{s,\thetavec}\!\left[\|\Delta\pi^*(s;\thetavec)-\Delta\widehat{\pi}_r(s;\thetavec)\|^2\right]\;\le\;\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}_{s,\thetavec}\!\left[\|\Delta\pi^*(s;\thetavec)\|^2\right].\label{eq:cp_residual}
+\end{equation}
+Now decompose
+\begin{equation}
+\pi_{\mathrm{CG}}(s;\thetavec)-\pi^*(s;\thetavec)\;=\;\underbrace{\left[\pi_{\mathrm{CG}}(s;\thetavec)-\big(\pi^*(s;\thetavec_0)+\Delta\widehat{\pi}_r(s;\thetavec)\big)\right]}_{\mathrm{(I)}\ \text{representational}}\;+\;\underbrace{\left[\Delta\widehat{\pi}_r(s;\thetavec)-\Delta\pi^*(s;\thetavec)\right]}_{\mathrm{(II)}\ \text{CP residual}},
+\label{eq:decomp}
+\end{equation}
+using $\pi^*(s;\thetavec)=\pi^*(s;\thetavec_0)+\Delta\pi^*(s;\thetavec)$.
+
+\textbf{Term (II).} Squaring and taking expectation gives $\mathbb{E}[\|\mathrm{(II)}\|^2]\le\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}[\|\Delta\pi^*\|^2]$ by Eq.~\ref{eq:cp_residual}.
+
+\textbf{Term (I).} We bound the ability of the \ours{} parameterization to match $\pi^*(s;\thetavec_0)+\Delta\widehat{\pi}_r$. Write
+\[\mathrm{(I)}\;=\;\underbrace{[\pi_{\mathrm{CG}}-(\pi_{\mathrm{base}}+\Delta\widetilde\pi_r)]}_{\mathrm{(Ia)}\ \text{opt+sigmoid fit}}\;+\;\underbrace{[\pi_{\mathrm{base}}-\pi^*(\cdot;\thetavec_0)]}_{\mathrm{(Ib)}\ \text{base matching}}\;+\;\underbrace{[\Delta\widetilde\pi_r-\Delta\widehat\pi_r]}_{\mathrm{(Ic)}\ \text{sigmoid family}},\]
+where $\Delta\widetilde\pi_r$ is the rank-$r$ LoRA-sigmoid parameterization at the population minimizer.
+(Ib) is bounded by $\varepsilon_{\mathrm{base}}$ in squared expectation (A1).
+For (Ic), let $\tilde h_{i,k}(\theta_i):=\alpha_{i,k}\sigma(w_{i,k}\theta_i+b_{i,k})$ be the affine-sigmoid approximations of $h_{i,k}^\star$ from (A2). Both $h_{i,k}^\star$ and $\tilde h_{i,k}$ are bounded by $M$ on $\Theta$. Using the telescoping identity
+\[\textstyle\prod_{i=1}^{d} a_i-\prod_{i=1}^{d} b_i\;=\;\sum_{j=1}^{d}(a_j-b_j)\,\big(\prod_{i<j}a_i\big)\big(\prod_{i>j}b_i\big),\]
+with $|a_i|,|b_i|\le M$, and applying Cauchy-Schwarz,
+\[\textstyle\Big(\prod_i h_{i,k}^\star(\theta_i)-\prod_i \tilde h_{i,k}(\theta_i)\Big)^2\;\le\;d\,M^{2(d-1)}\,\sum_{j=1}^{d}\big(h_{j,k}^\star(\theta_j)-\tilde h_{j,k}(\theta_j)\big)^2.\]
+Taking expectations over $\thetavec$ and applying (A2) gives
+\begin{align}
+\mathbb{E}_{\thetavec}\!\left[\Big(\prod_i h_{i,k}^\star-\prod_i \tilde h_{i,k}\Big)^2\right]
+&\le d\,M^{2(d-1)}\sum_{j=1}^{d}\mathbb{E}_{\theta_j}\!\left[(h_{j,k}^\star-\tilde h_{j,k})^2\right] \notag\\
+&\le d^2\,M^{2(d-1)}\,\varepsilon_{\mathrm{sig}}.
+\label{eq:sigmoid_factor_bound}
+\end{align}
+The outer LoRA combination $f_k^\star(s)=(sA_\ell)_k(B_\ell)_k$ satisfies
+\[
+\mathbb{E}_s\|f_k^\star\|^2\le\|A_\ell\|^2\,\|B_\ell\|^2\,\mathbb{E}_s\|s\|^2
+=S\,\|A_\ell\|^2\,\|B_\ell\|^2.
+\]
+Summing across the $r$ CP channels yields
+\begin{equation}
+\mathbb{E}[\|\mathrm{(Ic)}\|^2]\le S\,C_{A,B}\,r\,d^2\,M^{2(d-1)}\,\varepsilon_{\mathrm{sig}}.
+\label{eq:ic_bound}
+\end{equation}
+(Ia) reflects the gap between the population minimizer and the parameters actually learned; by (A3), $\mathbb{E}[\|\mathrm{(Ia)}\|^2]\le\varepsilon_{\mathrm{opt}}$.
+
+Applying $\|x+y+z\|^2\le 3(\|x\|^2+\|y\|^2+\|z\|^2)$ to the three-way split of (I),
+\[\mathbb{E}[\|\mathrm{(I)}\|^2]\;\le\;3\big(\varepsilon_{\mathrm{base}}+S\,C_{A,B}\,r\,d^2\,M^{2(d-1)}\,\varepsilon_{\mathrm{sig}}+\varepsilon_{\mathrm{opt}}\big)\;=\;\varepsilon_{\mathrm{rank}},\]
+by the definition of $\varepsilon_{\mathrm{rank}}$ above. Finally, applying $\|a+b\|^2\le 2\|a\|^2+2\|b\|^2$ to Eq.~\ref{eq:decomp}:
+\[\mathbb{E}[\|\pi_{\mathrm{CG}}-\pi^*\|^2]\;\le\;2\mathbb{E}[\|\mathrm{(I)}\|^2]+2\mathbb{E}[\|\mathrm{(II)}\|^2]\;\le\;2\varepsilon_{\mathrm{rank}}+2\varepsilon_{\mathrm{mult}}\cdot\mathbb{E}[\|\Delta\pi^*\|^2],\]
+which is the stated inequality. All constants are now explicit in the definition of $\varepsilon_{\mathrm{rank}}$.
+\end{proof}
+
+\paragraph{Remark on $\varepsilon_{\mathrm{rank}}$.} The three sources of $\varepsilon_{\mathrm{rank}}$ can be measured. (A1) is the pooled-BC training loss of $\pi_{\mathrm{base}}$. (A2) is the residual of fitting a sigmoid to the solved 1D CP factors, folded into the rank-$r$ drop of $\varepsilon_{\mathrm{mult}}$ in Table~\ref{tab:sep}. (A3) is the gap between training loss and held-out loss. We do not claim that $\varepsilon_{\mathrm{rank}}$ is small \emph{a priori} or that the full bound is numerically tight. The role of Prop.~\ref{prop:comp} is explanatory, not certifying.
+
+\paragraph{Remark on multi-layer LoRA.} The decomposition used in the proof writes $\Delta\widehat\pi_r$ as a single rank-$r$ CP of the output perturbation. A real \ours{} network inserts a LoRA block with a factored gate at \emph{each} layer, and the composition of layerwise gated LoRA does not exactly realize an output-level rank-$r$ CP in closed form. We treat (Ia) as the catch-all for this approximation: when the population minimizer is not exactly expressible by the multi-layer parameterization, the residual is absorbed into $\varepsilon_{\mathrm{opt}}$. This is the main reason we read Prop.~\ref{prop:comp} as an explanatory decomposition of where error comes from, rather than as a sharp bound on the trained network.
+
+\paragraph{Remark on $C_{A,B}$ and $S$.}\label{rem:CAB}
+The LoRA constant $C_{A,B}=\max_\ell\|A_\ell\|^2\|B_\ell\|^2$ is not bounded \emph{a priori} in unregularized training. We rely on three concrete observations rather than on a worst-case argument. First, LoRA initialization sets $B_\ell=0$, so $C_{A,B}=0$ at $t=0$ and grows smoothly during training. Second, BC loss is finite on a bounded action space, so runaway $\|A\|\|B\|$ would be penalized by gradient flow. Third, on the three checkpoints we instrumented we observe
+\[
+\max_\ell\|A_\ell\|_2\|B_\ell\|_2\le 4.1
+\]
+(HalfCheetah-5D $r{=}8$: $\le 2.8$; Ant-5D $r{=}8$: $\le 3.7$). We did not instrument LoRA norms on Hopper-5D, Walker2d-5D, or HalfCheetah-$d{=}7$; we expect comparable magnitudes but treat this as a measurement gap, not a proof.
+
+The observation factor $S=\mathbb{E}_s\|s\|^2$ is environment-dependent but finite. Under the standard MuJoCo reset distribution we empirically observe $S\in[10,10^3]$, with the larger values coming from velocity coordinates. Weight decay or spectral clipping would make $C_{A,B}$ explicit if desired; we did not use either, so the bound should be read as describing the empirical training regime, not as a worst-case guarantee.
+
+\paragraph{Remark on the constant $M$ and the scaling with $d$.} For our evaluated environments, the CP-factor magnitudes $\|h_{i,k}^\star\|_\infty$ are at most about $2.3$ after normalization (ALS on a bounded $\Theta$ via physics-parameter rescaling, Appendix~\ref{app:separability}). Taking $M\le 2.3$ gives $M^{2(d-1)}\le 10^{2.9}$ at $d{=}5$ and $\le 10^{4.3}$ at $d{=}7$. The bound depends \emph{formally} on $d$ through $M^{2(d-1)}$: for $d\gg 7$ the formal guarantee weakens even if the empirical $\varepsilon_{\mathrm{sig}}$ stays small. Proposition~\ref{prop:comp} is therefore meaningful in the regime we test ($d\le 7$) and should be read as an explanatory decomposition, not as a general scalability claim.
+
+\paragraph{Partial instantiation of the CP term.} Main-text Table~\ref{tab:instantiation} reports the partial instantiation of Proposition~\ref{prop:comp}. On all four environments the CP residual term is much smaller than the additive surrogate, supporting the claim that $\varepsilon_{\mathrm{mult}}$ is the more relevant explanatory quantity. This still does not by itself yield a tight overall bound, because $\varepsilon_{\mathrm{rank}}$ is not separately estimated.
+
+% ============================================================
+\section{Policy diversity: quantitative analysis}
+\label{app:diversity}
+
+Policy diversity is the average pairwise L2 distance between oracle actions on a shared set of $500$ reference observations:
+\begin{equation}
+D_{\mathrm{pol}} = \binom{|\Theta_{\mathrm{train}}|}{2}^{-1}\!\!\sum_{\thetavec,\thetavec'\in\Theta_{\mathrm{train}}}\!\!\mathbb{E}_{s}\!\left[\|\pi^*(s;\thetavec)-\pi^*(s;\thetavec')\|_2\right].
+\end{equation}
+
+\begin{table}[h]
+\centering
+\caption{Policy diversity vs.\ \ours{}'s zero-shot advantage over Concat (Table~\ref{tab:zeroshot}).}
+\label{tab:diversity}
+\small
+\begin{tabular}{lccc}
+\toprule
+Environment & Policy Diversity & \ours{}$-$Concat (pp) & Category \\
+\midrule
+HalfCheetah & 1.547 & $+34.7$ & Balance-free \\
+Ant         & 0.878 & $+22.8$ & Balance-free \\
+Walker2d    & 0.827 & $-10.3$ & Balance-dominated \\
+Hopper      & 0.259 & $-11.4$ & Balance-dominated \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Statistical caveat.} With $n{=}4$ environments, Pearson $r{=}0.83$ has $95\%$ CI $[-0.64,\,0.996]$ by Fisher $z$, so the quantitative reading is not informative. What the figure supports is a rank-order consistency: balance-free HalfCheetah and Ant on one side, balance-dominated Hopper and Walker2d on the other. The underlying story is that balance-free environments produce diverse gaits, where compositional gates help, while balance-dominated environments converge to a ``stay upright'' policy, where concatenation interpolates fine.
+
+% ============================================================
+\section{Ablations: gate composition, rank, and gate function}
+\label{app:ablations}
+
+\paragraph{Gate composition at $r{=}4$ (capacity-constrained).}
+
+\begin{table}[h]
+\centering
+\caption{Gate-composition ablation on HalfCheetah-5D at $r{=}4$. All gate types are capacity-constrained at this rank, so the multiplicative advantage does not show up yet. The main $r{=}8$ comparison is Table~\ref{tab:gate_r8} in the main text.}
+\label{tab:ablation_gate}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{2}{c}{2-axis (10)} & \multicolumn{2}{c}{3-axis (3)} & \multicolumn{2}{c}{All (13)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Gate type & Zero & Few & Zero & Few & Zero & Few \\
+\midrule
+Factored mult. & 83.6 & \textbf{102.9} & 35.3 & \textbf{106.6} & 68.3 & \textbf{104.1} \\
+Factored add.  & \textbf{90.4} & 101.6 & \textbf{42.3} & 104.1 & \textbf{75.1} & 102.4 \\
+Joint linear   & 97.0 & 101.9 & 47.7 & 103.1 & 81.4 & 102.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Factored linear vs.\ MLP gate.}
+Replacing $\sigma(w_i\theta_i{+}b_i)$ with a per-dim $2$-layer MLP $\sigma(w_2\cdot\mathrm{ReLU}(w_1\theta_i+b_1)+b_2)$ (hidden $16$) increases gate parameters by $10$ to $12.5\times$. There is no consistent improvement (Table~\ref{tab:mlp_gate}): the linear gate is not the bottleneck.
+
+\begin{table}[h]
+\centering
+\caption{Linear vs.\ MLP gate on HalfCheetah-5D ($n{=}2$ BC seeds; \%oracle mean$\pm$std across seeds; wins are per-(seed,config) out of $2{\times}13{=}26$, showing which gate family scores higher on each config-seed pair).}
+\label{tab:mlp_gate}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Gate type & Rank & Gate params & Zero \%Orc & Few \%Orc & Wins (z/f) \\
+\midrule
+Factored linear & 4 & 160     & \textbf{80.1$\pm$6.7} & 99.6$\pm$2.3  & 14/12 \\
+MLP (h=16)      & 4 & 2{,}000 & 75.1$\pm$5.0          & \textbf{100.6$\pm$0.9} & 12/14 \\
+Factored linear & 8 & 320     & \textbf{79.0$\pm$1.1} & 100.3$\pm$0.5 & 13/9 \\
+MLP (h=16)      & 8 & 3{,}360 & 73.7$\pm$6.8          & \textbf{100.9$\pm$0.3} & 13/17 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\noindent All paired $t$-tests per-config (MLP minus factored) are non-significant: zero-shot $r{=}4$ $p{=}0.93$, $r{=}8$ $p{=}0.95$; few-shot $r{=}4$ $p{=}0.83$, $r{=}8$ $p{=}0.66$. The $10$ to $12.5\times$ gate-parameter increase does not give a consistent improvement in either phase.
+
+\paragraph{FiLM/TIDE comparison.}
+Across the four standard environments, FiLM/TIDE is below \ours{} on every zero-shot comparison (Table~\ref{tab:zeroshot}). The clearest failure is HalfCheetah, where TIDE produces negative returns. This fits the idea that joint affine modulation,
+\[
+x \mapsto \gamma(\thetavec)\odot x+\beta(\thetavec),
+\]
+does not extrapolate well from axis-aligned supervision to unseen multi-axis combinations. Even replacing the joint context encoder with a factored one (TIDE-F) reaches only $31.1\%$ on HalfCheetah, still far below the factored multiplicative gate.
+
+% ============================================================
+\section{\texorpdfstring{$d{=}7$}{d=7} scaling: raw returns}
+\label{app:d7}
+
+Main-text Sec.~\ref{sec:d7} and Table~\ref{tab:d7} report \%oracle; here we give raw average returns for reference. HalfCheetah-$d{=}7$ adds actuator-gear scale and geometry-size scale; $2d{+}1=15$ training configs; $26$ held-out test combinations ($21$ two-axis, $5$ three-axis).
+
+\begin{table}[h]
+\centering
+\caption{HalfCheetah-$d{=}7$ raw average returns (\%oracle in Table~\ref{tab:d7}).}
+\label{tab:d7_raw}
+\small
+\begin{tabular}{lcc}
+\toprule
+Method & 2-axis return ($21$) & 3-axis return ($5$) \\
+\midrule
+Oracle           & 1000 & 2345 \\
+\ours{} (zero)   & 713  & 497  \\
+Concat (zero)    & 305  & 315  \\
+\ours{} (few)    & \textbf{1001} & \textbf{2431} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ============================================================
+\section{Extrapolation beyond training range}
+\label{app:extrap}
+
+We test HalfCheetah-5D ($r{=}8$) on physics values outside the training range, for example gravity $-4$ or $-18$ versus training $[-14,-6]$. Main-text Table~\ref{tab:extrap_main} shows the collapse-vs-no-collapse headline; the full per-configuration breakdown is Table~\ref{tab:extrapolation_full}.
+
+\begin{table}[h]
+\centering
+\caption{Full extrapolation results on HalfCheetah-5D. Concat zero-shot \emph{collapses} on $2/9$ extrapolation configs (marked $^\dagger$; negative returns); \ours{} never collapses. Few-shot recovers expert-scale performance for both on most configs.}
+\label{tab:extrapolation_full}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+ & & \multicolumn{2}{c}{\ours{}} & \multicolumn{2}{c}{Concat} \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6}
+Config & Oracle & Zero & Few & Zero & Few \\
+\midrule
+\multicolumn{6}{l}{\textit{Single-axis extrapolation}} \\
+gra=$-4.0$        & 452  & \textbf{161} & 91 & 163 & 80 \\
+gra=$-18.0$       & 1112 & \textbf{60}  & \textbf{105} & 52 & 101 \\
+mas=0.5           & 1065 & \textbf{113} & 95 & 108 & 100 \\
+mas=1.6$^\dagger$ & 1145 & \textbf{109} & 100 & $-0.5$ & 100 \\
+fri=0.3           & 6863 & \textbf{33}  & 97 & 26 & 96 \\
+fri=3.0           & 1124 & \textbf{104} & \textbf{154} & 74 & 136 \\
+\midrule
+\multicolumn{6}{l}{\textit{Mixed extrapolation}} \\
+gra=$-4$,mas=1.3$^\dagger$ & 770 & \textbf{88} & \textbf{105} & $-16$ & 100 \\
+gra=$-18$,fri=0.5          & 1753 & 25 & 98 & \textbf{29} & 98 \\
+mas=0.5,dam=2.0            & 1209 & 40 & \textbf{102} & 43 & 83 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ============================================================
+\section{Parameter and compute efficiency}
+\label{app:efficiency}
+
+\begin{table}[h]
+\centering
+\caption{Total compute (HalfCheetah). Oracle PPO training is one-time and shared across all BC methods; it is easily parallelizable.}
+\label{tab:compute}
+\small
+\begin{tabular}{lccc}
+\toprule
+Method & Oracle PPO & DR PPO & Total env steps \\
+\midrule
+\ours{}  & $11\!\times\!1\mathrm{M}$ & -- & 11M \\
+Concat   & $11\!\times\!1\mathrm{M}$ & -- & 11M \\
+DR       & -- & 2M & 2M \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Why DR exceeds $100\%$ oracle on Ant and Walker2d.}
+Table~\ref{tab:dr_raw} reports the raw-return comparison behind DR's $>100\%$ entries. The BC methods (\ours{}, Concat, FiLM/TIDE) are all trained on the same oracle demonstrations and share the same ceiling on those environments, so the BC comparison is unaffected. For the DR comparison, Table~\ref{tab:zeroshot}'s Ant and Walker2d DR entries should be read as reflecting \emph{DR's robustness under extra compute}, not as a gap in \%oracle as a metric.
+
+\begin{table}[h]
+\centering
+\caption{Raw average returns for DR vs.\ per-config oracles on the zero-shot test set (mean over $13$ unseen configs). DR outperforms the oracles on Ant/Walker2d because those oracles are under-trained; this inflates the \%Oracle metric for DR without reflecting a stronger policy class.}
+\label{tab:dr_raw}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Environment & Oracle avg. return & DR avg. return & DR / Oracle & PPO oracle budget \\
+\midrule
+HalfCheetah & $1212$ & $789$ & $65.1\%$ & $2\!\times\!10^6$ \\
+Ant         & $1150$ & $2085$ & $181.2\%$ & $2\!\times\!10^6$ (under-trained) \\
+Hopper      & $1615$ & $1391$ & $86.1\%$ & $1\!\times\!10^6$ \\
+Walker2d    & $1404$ & $2106$ & $150.0\%$ & $1\!\times\!10^6$ (under-trained) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ============================================================
+\section{2D parameter results and multi-seed validation}
+\label{app:2d}
+
+Table~\ref{tab:2d_results} reports the simpler $d{=}2$ setting (gravity and mass scale). \ours{} and Concat+FS are already comparable there after few-shot calibration, which supports the reading that the advantage of factored gating appears most clearly in the compositional, higher-dimensional regime.
+
+\begin{table}[h]
+\centering
+\caption{Few-shot $d{=}2$ (gravity + mass). $3$ seeds.}
+\label{tab:2d_results}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & Params & Hopper & HalfCheetah & Walker2d \\
+\midrule
+Oracle      & --    & $2744 \pm 8$   & $1151 \pm 9$  & $757 \pm 29$ \\
+\ours{}-r8  & 12.5K & $2698 \pm 49$  & $1142 \pm 2$  & $892 \pm 27$ \\
+Concat+FS   & 137K  & $2680 \pm 63$  & $1138 \pm 9$  & $776 \pm 65$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Multi-seed zero-shot and few-shot}
+\label{app:multiseed}
+
+\begin{table}[h]
+\centering
+\caption{Multi-seed zero-/few-shot (\%oracle, mean$\pm$std, $3$ BC seeds).}
+\label{tab:multiseed}
+\small
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{Zero-shot} & \multicolumn{2}{c}{Few-shot} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+Environment & \ours{}-r8 & Concat & \ours{}-r8 & Concat+FS \\
+\midrule
+HalfCheetah & $73.2 \pm 2.2$ & $38.5 \pm 2.5$ & $100.3 \pm 0.7$ & $99.8 \pm 0.8$ \\
+Hopper      & $55.8 \pm 7.9$ & $67.2 \pm 5.7$ & $95.5 \pm 2.7$  & $92.6 \pm 1.6$ \\
+Walker2d    & $67.2 \pm 3.3$ & $77.5 \pm 12.3$ & $99.0 \pm 1.0$ & $99.6 \pm 1.1$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ============================================================
+\section{Implementation details}
+\label{app:impl}
+
+\begin{table}[h]
+\centering
+\caption{Physics parameter ranges (same for all environments). Center values are MuJoCo defaults.}
+\label{tab:params}
+\small
+\begin{tabular}{lccc}
+\toprule
+Parameter & Low & Center & High \\
+\midrule
+Gravity       & $-6.0$ & $-9.81$ & $-14.0$ \\
+Mass scale    & $0.75$ & $1.0$   & $1.3$ \\
+Friction scale& $0.5$  & $1.0$   & $2.0$ \\
+Damping scale & $0.5$  & $1.0$   & $2.0$ \\
+Armature scale& $0.5$  & $1.0$   & $2.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Architecture.} 3-layer MLP, hidden $h{=}256$, ELU activations, LayerNorm per layer, residual connections between layers 1--2 and 2--3.
+
+\paragraph{Training.} Base network: AdamW, lr $10^{-3}$, weight decay $10^{-4}$, cosine schedule, 200 epochs, batch $512$. Adaptation (Phase 2): same settings, 200 epochs. Few-shot: AdamW, lr $5{\times}10^{-3}$, 30 epochs, batch $256$. All BC uses MSE.
+
+\paragraph{PPO experts.} Stable Baselines3 PPO with learning rate $3\!\times\!10^{-4}$, $2048$ steps per update, batch size $256$, $10$ epochs per update, $\gamma{=}0.99$, GAE $\lambda{=}0.95$, clipping $0.2$, entropy bonus $0.005$, and $8$ parallel environments. We use $10^6$ steps on HalfCheetah, Hopper, and Walker2d, and $2\!\times\!10^6$ on Ant.
+
+\paragraph{Domain Randomization.} Single PPO policy per environment; at each episode reset, one of the $11$ training configs is sampled uniformly. Same hyperparameters as oracle; $2\!\times\!10^6$ steps for HC/Hopper/Walker2d, $4\!\times\!10^6$ for Ant. The DR policy receives no $\thetavec$ input. DR+LoRA/Full-FT few-shot uses the same $20$-episode, $30$-epoch protocol as \ours{}.
+
+\paragraph{Physics parameter normalization.} All $\theta_i$ are normalized to zero mean and unit variance (training distribution) before being fed to gates.
+
+\paragraph{$\varepsilon_{\mathrm{mult}}$ fitting.} Rank-$r$ CP of $\Delta\pi^*$ via gradient descent with $f_k(s)$ parameterized as learnable per-observation vectors and $h_{i,k}(\theta_i)=\sigma(w_{ik}\theta_i+b_{ik})$; Adam (lr $10^{-2}$) with cosine annealing over $3{,}000$ iterations on $500$ shared reference observations. Non-convex: reported values are upper bounds.
+
+\end{document}

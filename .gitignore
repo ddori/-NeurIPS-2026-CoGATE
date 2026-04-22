@@ -9,8 +9,31 @@ __pycache__/
 
 # Logs & temp outputs
 *.txt
+*.log
+*.out
 run_stderr.txt
 run_stdout.txt
+nohup_*.out
+
+# LaTeX build artifacts (keep .tex and .pdf)
+*.aux
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+*.toc
+*.bbl
+*.blg
+*.bak
+*_backup.tex
+*.tex.bak
+paper/paper/
+
+# Third-party PDFs (not ours to distribute)
+MAML.pdf
+
+# LaTeX / PDF preview artifacts
+paper/.pagecheck/
+paper/CoGATE_2.pdf
 
 # Virtual env
 env/
@@ -23,6 +46,7 @@ Thumbs.db
 
 # NVIDIA stuff
 NVIDIA Corporation/
+**/NVIDIA Corporation/
 
 # Claude internal
 .claude/

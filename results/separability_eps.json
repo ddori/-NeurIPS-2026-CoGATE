@@ -1,0 +1,22 @@
+{
+  "HalfCheetah": {
+    "eps_sep_mean": 1.4017829895019531,
+    "eps_sep_std": 0.35289061069488525,
+    "n_configs": 13
+  },
+  "Hopper": {
+    "eps_sep_mean": 1.389972448348999,
+    "eps_sep_std": 0.39825335144996643,
+    "n_configs": 13
+  },
+  "Walker2d": {
+    "eps_sep_mean": 1.4913957118988037,
+    "eps_sep_std": 0.36893874406814575,
+    "n_configs": 13
+  },
+  "Ant": {
+    "eps_sep_mean": 1.5329970121383667,
+    "eps_sep_std": 0.23995010554790497,
+    "n_configs": 13
+  }
+}

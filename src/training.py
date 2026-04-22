@@ -60,8 +60,11 @@ def train_tide_twophase(tide, S_src, A_src, T_src, S_all, A_all, T_all,
     sch = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=ep_env)
     n_all = len(S_all); best = (1e9, None)
 
-    # Pre-compute unique theta values for affine reg
-    T_unique = torch.unique(T_all.squeeze(-1))
+    # Pre-compute unique theta values for affine reg (handles 1D and multi-D)
+    if T_all.dim() == 1 or (T_all.dim() == 2 and T_all.shape[1] == 1):
+        T_unique = torch.unique(T_all.view(-1, 1), dim=0)  # [K, 1]
+    else:
+        T_unique = torch.unique(T_all, dim=0)  # [K, d_theta]
     lam_affine = 0.1  # affine consistency weight
 
     for ep in range(ep_env):
@@ -76,13 +79,14 @@ def train_tide_twophase(tide, S_src, A_src, T_src, S_all, A_all, T_all,
             # pi(s, theta2) ~ alpha * pi(s, theta1) + beta
             if len(T_unique) >= 2 and ep % 3 == 0:
                 # Sample a pair of thetas
-                ti, tj = T_unique[torch.randint(len(T_unique), (2,))]
-                if ti != tj:
+                ij = torch.randint(len(T_unique), (2,))
+                ti, tj = T_unique[ij[0]], T_unique[ij[1]]
+                if not torch.equal(ti, tj):
                     # Use a small subset of states
                     sub = idx[:min(64, len(idx))]
                     s_sub = S_all[sub]
-                    t1 = torch.full((len(sub), 1), ti.item(), device=device)
-                    t2 = torch.full((len(sub), 1), tj.item(), device=device)
+                    t1 = ti.unsqueeze(0).expand(len(sub), -1)
+                    t2 = tj.unsqueeze(0).expand(len(sub), -1)
                     with torch.no_grad():
                         p1 = tide(s_sub, t1)
                     p2 = tide(s_sub, t2)
@@ -194,6 +198,81 @@ def fewshot_finetune(model, S, A, T, n_epochs=150, bs=256,
             idx = perm[i:i+bs]
             pred = fm(S[idx], T[idx]) if cond else fm(S[idx])
             loss = F.mse_loss(pred, A[idx])
+            opt.zero_grad(); loss.backward(); opt.step()
+            el += loss.item(); nb += 1
+        avg = el / max(nb, 1)
+        if avg < best[0]: best = (avg, copy.deepcopy(fm.state_dict()))
+    if best[1]: fm.load_state_dict(best[1])
+    return fm
+
+
+def calibrate_lora(model, S, A, n_epochs=30, bs=256, lr=5e-3, device="cpu"):
+    """LoRA few-shot calibration: freeze base, only tune LoRA params."""
+    fm = copy.deepcopy(model)
+    for p in fm.parameters():
+        p.requires_grad = False
+    for p in fm.lora_params():
+        p.requires_grad = True
+    opt = optim.AdamW(fm.lora_params(), lr=lr, weight_decay=1e-4)
+    best = (1e9, None)
+    for _ in range(n_epochs):
+        perm = torch.randperm(len(S), device=device)
+        el = nb = 0
+        for i in range(0, len(S), bs):
+            idx = perm[i:i+bs]
+            loss = F.mse_loss(fm(S[idx]), A[idx])
+            opt.zero_grad(); loss.backward(); opt.step()
+            el += loss.item(); nb += 1
+        avg = el / max(nb, 1)
+        if avg < best[0]: best = (avg, copy.deepcopy(fm.state_dict()))
+    if best[1]: fm.load_state_dict(best[1])
+    return fm
+
+
+def train_context_lora(model, S, A, T, n_epochs=200, bs=512, lr=1e-3, device="cpu"):
+    """Train ContextLoRA adapt params (gates+LoRA) on multi-env data.
+    Base network must be pre-trained and is frozen."""
+    for p in model.parameters():
+        p.requires_grad = False
+    for p in model.adapt_params():
+        p.requires_grad = True
+    opt = optim.AdamW(model.adapt_params(), lr=lr, weight_decay=1e-4)
+    sch = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_epochs)
+    n = len(S); best = (1e9, None)
+    for ep in range(n_epochs):
+        perm = torch.randperm(n, device=device)
+        el = nb = 0
+        for i in range(0, n, bs):
+            idx = perm[i:i+bs]
+            loss = F.mse_loss(model(S[idx], T[idx]), A[idx])
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step(); el += loss.item(); nb += 1
+        sch.step()
+        avg = el / max(nb, 1)
+        if avg < best[0]: best = (avg, copy.deepcopy(model.state_dict()))
+    if best[1]: model.load_state_dict(best[1])
+    # Restore requires_grad
+    for p in model.parameters():
+        p.requires_grad = True
+    return best[0]
+
+
+def calibrate_context_lora(model, S, A, T, n_epochs=30, bs=256, lr=5e-3, device="cpu"):
+    """Few-shot calibration for ContextLoRA: fine-tune ctx+gates+LoRA."""
+    fm = copy.deepcopy(model)
+    for p in fm.parameters():
+        p.requires_grad = False
+    for p in fm.adapt_params():
+        p.requires_grad = True
+    opt = optim.AdamW(fm.adapt_params(), lr=lr, weight_decay=1e-4)
+    best = (1e9, None)
+    for _ in range(n_epochs):
+        perm = torch.randperm(len(S), device=device)
+        el = nb = 0
+        for i in range(0, len(S), bs):
+            idx = perm[i:i+bs]
+            loss = F.mse_loss(fm(S[idx], T[idx]), A[idx])
             opt.zero_grad(); loss.backward(); opt.step()
             el += loss.item(); nb += 1
         avg = el / max(nb, 1)
